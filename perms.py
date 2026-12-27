@@ -50,3 +50,12 @@ async def can_configure(db, member) -> bool:
         return True
     s = await db.settings(member.guild.id)
     return not s["head_role_id"] and member.guild_permissions.administrator
+
+
+async def can_review_bl(db, member):
+    if is_owner(member.id) or await is_head(db, member):
+        return True
+    rid = await db.bl_review_role(member.guild.id)
+    if rid is None:
+        return await member_degree(db, member) == 1
+    return any(r.id == rid for r in member.roles)
