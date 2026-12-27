@@ -414,6 +414,7 @@ class Setup(commands.Cog):
                "`m!set degree <@роль> <1-3|нет>` — привязка роли к степени\n"
                "`m!set caps <1-3> <возможности…|none>` — возможности степени (`m!caps` — список)\n"
                "`m!set reprimands <#канал>` — канал выговоров и предупреждений\n"
+               "`m!set blreview <@роль|auto>` — роль для рассмотрения запросов ЧС (по умолчанию степень 1)\n"
                "`m!set blacklist <#канал>` — канал ЧС\n"
                "`m!setup` — мастер с кнопками, `m!settings` — панель настроек")
         await ctx.reply(embed=discord.Embed(title="Команды настройки", description=txt, color=BLURPLE),
@@ -510,6 +511,18 @@ class Setup(commands.Cog):
     async def set_reprimands(self, ctx, channel: discord.TextChannel):
         await self.bot.db.set_settings(ctx.guild.id, rep_channel_id=channel.id)
         await self._ok(ctx, f"Канал выговоров и предупреждений: {channel.mention}")
+
+    @set_.command(name="blreview")
+    @cfg()
+    async def set_blreview(self, ctx, *, role: str):
+        if role.casefold() == "auto":
+            await self.bot.db.set_bl_review_role(ctx.guild.id, None)
+            return await self._ok(ctx, "Запросы ЧС рассматривают степень 1 и глава.")
+        reviewer = await commands.RoleConverter().convert(ctx, role)
+        if reviewer.is_default():
+            return await self._bad(ctx, "Нельзя выбрать @everyone.")
+        await self.bot.db.set_bl_review_role(ctx.guild.id, reviewer.id)
+        await self._ok(ctx, f"Запросы ЧС рассматривают {reviewer.mention} и глава.")
 
     @set_.command(name="blacklist", aliases=["чс"])
     @cfg()

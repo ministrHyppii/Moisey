@@ -56,6 +56,19 @@ CREATE TABLE IF NOT EXISTS punishments (
     end_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_pun ON punishments (player_id, guild_id, status);
+CREATE TABLE IF NOT EXISTS bl_review_roles (
+    guild_id INTEGER PRIMARY KEY,
+    role_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bl_requests (
+    message_id INTEGER PRIMARY KEY,
+    guild_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    who TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    cond TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS tables_posted (
     guild_id INTEGER NOT NULL,
     kind TEXT NOT NULL,
@@ -199,11 +212,11 @@ class Database:
         return True, None, pid
 
     # ── наказания ────────────────────────────────────────────
-    async def add_punishment(self, gid, pid, kind, issuer_id, issuer_text, reason, cond=None):
+    async def add_punishment(self, gid, pid, kind, issuer_id, issuer_text, reason, cond=None, *, status="active"):
         return await self.run(
-            "INSERT INTO punishments (guild_id, player_id, kind, issuer_id, issuer_text, reason, cond, created_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (gid, pid, kind, issuer_id, issuer_text, reason, cond, int(time.time())),
+            "INSERT INTO punishments (guild_id, player_id, kind, issuer_id, issuer_text, reason, cond, status, created_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (gid, pid, kind, issuer_id, issuer_text, reason, cond, status, int(time.time())),
         )
 
     async def active(self, gid, pid, kind):
@@ -236,6 +249,33 @@ class Database:
             " ORDER BY created_at DESC, id DESC",
             (pid, *gids, *statuses),
         )
+
+    # ── заявки на ЧС ─────────────────────────────────────────
+    async def bl_review_role(self, gid):
+        row = await self.one("SELECT role_id FROM bl_review_roles WHERE guild_id=?", (gid,))
+        return row["role_id"] if row else None
+
+    async def set_bl_review_role(self, gid, rid):
+        if rid is None:
+            await self.run("DELETE FROM bl_review_roles WHERE guild_id=?", (gid,))
+        else:
+            await self.run("INSERT OR REPLACE INTO bl_review_roles VALUES (?, ?)", (gid, rid))
+
+    async def save_bl_request(self, mid, gid, author_id, target, who, reason, cond):
+        await self.run(
+            "INSERT INTO bl_requests (message_id, guild_id, author_id, target, who, reason, cond)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)", (mid, gid, author_id, target, who, reason, cond))
+
+    async def bl_request(self, mid, gid):
+        return await self.one("SELECT * FROM bl_requests WHERE message_id=? AND guild_id=?", (mid, gid))
+
+    async def discard_pending_bl(self, pid):
+        await self.run("DELETE FROM punishments WHERE id=? AND status='pending'", (pid,))
+
+    async def close_bl_request(self, mid, pid=None):
+        if pid is not None:
+            await self.conn.execute("UPDATE punishments SET status='active' WHERE id=? AND status='pending'", (pid,))
+        await self.run("DELETE FROM bl_requests WHERE message_id=?", (mid,))
 
     # ── опубликованные таблицы ───────────────────────────────
     async def save_table(self, gid, kind, channel_id, message_id):

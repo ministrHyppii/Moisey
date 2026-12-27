@@ -1,10 +1,13 @@
 """Предупреждения, выговоры, ЧС и их снятие. Слэш-команды открывают модальные окна; те же действия есть через m!."""
+import asyncio
+from collections import defaultdict
 from typing import Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.bl_requests import ReviewView, submit_request
 from config import BLURPLE, CAP_ADD, CAP_REM, CAPS, GREEN, KINDS, MAX_REPS, MAX_WARNS, RED
 from perms import has_cap
 from util import dfmt, err_embed, issuer_display, label_of, resolve_target, server_title
@@ -23,13 +26,13 @@ def kind_from_text(t: str):
 
 class PunishModal(discord.ui.Modal):
     def __init__(self, cog, actor, kind, action):
-        titles = {("bl", "add"): "Чёрный список (ЧС)", ("bl", "remove"): "Снятие ЧС",
+        titles = {("bl", "request"): "Запрос ЧС", ("bl", "add"): "Чёрный список (ЧС)", ("bl", "remove"): "Снятие ЧС",
                   ("warn", "add"): "Предупреждение / выговор", ("rep", "add"): "Предупреждение / выговор",
                   ("warn", "remove"): "Снятие предупреждения / выговора",
                   ("rep", "remove"): "Снятие предупреждения / выговора"}
         super().__init__(title=titles[(kind, action)][:45], timeout=900)
         self.cog, self.kind, self.action = cog, kind, action
-        add = action == "add"
+        add = action in ("add", "request")
         self.who = discord.ui.TextInput(label="Кто выдаёт" if add else "Кто снимает",
                                         default=actor.display_name[:80], max_length=80)
         self.target = discord.ui.TextInput(label="Кому" if add else "Кому снимают", max_length=80,
@@ -57,6 +60,9 @@ class PunishModal(discord.ui.Modal):
                 return await inter.followup.send(
                     embed=err_embed("Тип должен быть «предупреждение» или «выговор»."), ephemeral=True)
         who, target, reason = self.who.value, self.target.value, self.reason.value
+        if self.action == "request":
+            emb = await submit_request(self.cog, inter, target, who, reason, self.extra.value)
+            return await inter.followup.send(embed=emb, ephemeral=True)
         if self.action == "add":
             cond = self.extra.value if self.kind == "bl" else None
             _, emb = await self.cog.issue(inter.guild, inter.user, kind, target, reason, who, cond)
@@ -108,6 +114,15 @@ class FormView(discord.ui.View):
 class Punish(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        # Прямой ЧС и решения по заявкам на одном сервере не должны обгонять друг друга.
+        self.bl_locks = defaultdict(asyncio.Lock)
+        self.review_view = ReviewView(self)
+
+    async def cog_load(self):
+        self.bot.add_view(self.review_view)
+
+    async def cog_unload(self):
+        self.review_view.stop()
 
     # ── ядро ─────────────────────────────────────────────────
     async def _gate(self, guild, actor, cap):
@@ -156,10 +171,16 @@ class Punish(commands.Cog):
 
     # ── выдача ───────────────────────────────────────────────
     async def issue(self, guild, actor, kind, target, reason, who="", cond=None):
-        db = self.bot.db
         s, e = await self._gate(guild, actor, CAP_ADD[kind])
         if e:
             return False, err_embed(e)
+        if kind == "bl":
+            async with self.bl_locks[guild.id]:
+                return await self._issue(guild, actor, s, kind, target, reason, who, cond)
+        return await self._issue(guild, actor, s, kind, target, reason, who, cond)
+
+    async def _issue(self, guild, actor, s, kind, target, reason, who, cond, *, request=None):
+        db = self.bot.db
         reason = (reason or "").strip()
         if not reason:
             return False, err_embed("Укажите причину.")
@@ -169,11 +190,23 @@ class Punish(commands.Cog):
         if kind == "bl" and await db.active(guild.id, player["id"], "bl"):
             return False, err_embed("Этот игрок уже находится в ЧС этого сервера.")
 
-        who_txt = issuer_display(guild, actor, who)
-        pid = await db.add_punishment(guild.id, player["id"], kind, actor.id, who_txt, reason, cond)
+        if request and player["discord_id"] and target not in (
+                str(player["discord_id"]), f"<@{player['discord_id']}>", f"<@!{player['discord_id']}>"):
+            return False, err_embed("Изменилась привязка игрока к Discord. Подайте новый запрос.")
+        who_txt = who if request else issuer_display(guild, actor, who)
+        pid = await db.add_punishment(guild.id, player["id"], kind, actor.id, who_txt, reason, cond,
+                                      status="pending" if request else "active")
         counters = await self.counters(guild.id, player["id"]) if kind != "bl" else None
         emb = await self.build_embed(guild, kind, "add", player, who_txt, reason, pid, cond, counters, actor)
+        if request:
+            emb.add_field(name="Автор запроса", value=f"<@{request['author_id']}>")
+            emb.add_field(name="Одобрил(а)", value=actor.mention)
         msg = await self.post(guild, s, kind, emb)
+        if request:
+            if not msg:
+                await db.discard_pending_bl(pid)
+                return False, err_embed("Не удалось опубликовать ЧС. Проверьте права бота и повторите одобрение.")
+            await db.close_bl_request(request["message_id"], pid)
 
         notes = ["🆕 Создана новая карточка игрока."] if created else []
         if kind == "warn":
@@ -308,6 +341,11 @@ class Punish(commands.Cog):
         if await self._precheck(inter, CAP_REM["warn"], CAP_REM["rep"]):
             await inter.response.send_modal(PunishModal(self, inter.user, kind.value if kind else "rep", "remove"))
 
+    @app_commands.command(name="запрос-чс", description="Отправить запрос на ЧС в этот канал на рассмотрение")
+    @app_commands.guild_only()
+    async def slash_bl_request(self, inter: discord.Interaction):
+        await inter.response.send_modal(PunishModal(self, inter.user, "bl", "request"))
+
     @app_commands.command(name="чс", description="Внести игрока в ЧС (откроется форма)")
     @app_commands.guild_only()
     async def slash_bl(self, inter: discord.Interaction):
@@ -357,6 +395,13 @@ class Punish(commands.Cog):
     async def p_rep(self, ctx, target: Optional[str] = None, *, reason: Optional[str] = None):
         """m!reprimand <кому> <причина>"""
         await self._p_add(ctx, "rep", target, reason)
+
+    @commands.command(name="requestbl", aliases=["запрос-чс", "запросчс"])
+    @commands.guild_only()
+    async def p_bl_request(self, ctx):
+        """m!запрос-чс — отправить запрос ЧС на рассмотрение в этот канал."""
+        await ctx.reply("Заполните форму запроса ЧС.", view=FormView(self, ctx.author, "bl", "request"),
+                        mention_author=False)
 
     @commands.command(name="bl", aliases=["чс"])
     @commands.guild_only()
